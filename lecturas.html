@@ -28,7 +28,7 @@
         
         .scroll-area { flex: 1; overflow-y: auto; padding: 0 25px 40px 25px; }
         .table-body-container { background: var(--panel); border-radius: 0 0 12px 12px; border: 1px solid var(--border); width: 100%; max-width: 1300px; margin: 0 auto; }
-        .data-row { display: grid; grid-template-columns: 1fr 2fr 2fr 1fr 1fr; padding: 12px 20px; border-bottom: 1px solid var(--border); align-items: center; font-size: 0.95rem; transition: background 0.2s; }
+        .data-row { display: grid; grid-template-columns: 1fr 2fr 2fr 1fr 1fr; padding: 12px 20px; border-bottom: 1px solid var(--border); align-items: center; font-size: 0.95rem; transition: background 0.2s; content-visibility: auto; contain-intrinsic-size: 56px; }
         .data-row:hover { background: rgba(255,255,255,0.05); }
         .data-row.duplicated { background: rgba(239, 68, 68, 0.15); border-left: 4px solid var(--danger); }
         
@@ -44,7 +44,7 @@
     <div class="top-container">
         <div class="header-fixed">
             <div class="header-top">
-                <h3 style="margin:0;">CONSOLIDADOR DE PICKING <small style="color:var(--accent)">| Sesión 1 & 2</small></h3>
+                <h3 style="margin:0;">CONSOLIDADOR DE PICKING <small style="color:var(--accent)">| Sesión 1 & 2</small> <small id="connStatus" style="font-size:0.75rem; margin-left:8px; color:#94a3b8;">● Conectando...</small></h3>
                 <div id="statsCounter" style="font-size: 0.95rem; font-weight: bold; background: rgba(255,255,255,0.05); padding: 5px 15px; border-radius: 6px; border: 1px solid var(--border);">
                     Registros: <span style="color: white;">0</span> &nbsp;|&nbsp; Duplicados: <span style="color: var(--danger);">0</span>
                 </div>
@@ -75,7 +75,7 @@
 
 <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-app.js";
-    import { getDatabase, ref, onChildAdded, onChildChanged, onChildRemoved, set, remove } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-database.js";
+    import { getDatabase, ref, onValue, onChildAdded, onChildChanged, onChildRemoved, update } from "https://www.gstatic.com/firebasejs/10.8.1/firebase-database.js";
 
     const config1 = { apiKey: "AIzaSyClp2tVcoeIE_ZOedIzP6zyEXEoP9Em0tM", databaseURL: "https://chatpareja-3fbce-default-rtdb.firebaseio.com", projectId: "chatpareja-3fbce" };
     const config2 = { apiKey: "AIzaSyAENxoHkiH5XrW5iOYJl9ci_w8SSYoLw3s", databaseURL: "https://verproductos-40224-default-rtdb.firebaseio.com", projectId: "verproductos-40224" };
@@ -91,7 +91,10 @@
     let combinedData = [];
     let showDuplicatesOnly = false;
     let searchTerm = "";
-    let debounceTimer; 
+    let debounceTimer;
+    let processTimer = null;
+    let conn1 = false;
+    let conn2 = false;
     
     // Novedad: Mapa en memoria para el DOM in-place
     const rowElements = new Map(); 
@@ -102,29 +105,73 @@
         return match ? parseInt(match[0], 10).toString() : "";
     }
 
+    function updateConnStatus() {
+        const statusEl = document.getElementById('connStatus');
+        if (!statusEl) return;
+        if (conn1 && conn2) {
+            statusEl.textContent = '● Online (S1 & S2)';
+            statusEl.style.color = 'var(--success)';
+        } else if (conn1 || conn2) {
+            statusEl.textContent = conn1 ? '● Parcial (S1 Online / S2 Offline)' : '● Parcial (S1 Offline / S2 Online)';
+            statusEl.style.color = 'var(--warning)';
+        } else {
+            statusEl.textContent = '● Sin conexión';
+            statusEl.style.color = 'var(--danger)';
+        }
+    }
+
+    onValue(ref(db1, '.info/connected'), (snap) => { conn1 = snap.val() === true; updateConnStatus(); });
+    onValue(ref(db2, '.info/connected'), (snap) => { conn2 = snap.val() === true; updateConnStatus(); });
+
+    function scheduleProcessData() {
+        if (processTimer) clearTimeout(processTimer);
+        processTimer = setTimeout(() => {
+            processTimer = null;
+            processData();
+        }, 50);
+    }
+
     // Optimización DB: Listeners granulares, solo descargan la ubicación afectada
     function listenToApp(db, dataObj, sessionNum) {
         const stRef = ref(db, 'picking_live/stationsData');
-        onChildAdded(stRef, (snap) => { dataObj[snap.key] = snap.val(); processData(); });
-        onChildChanged(stRef, (snap) => { dataObj[snap.key] = snap.val(); processData(); });
-        onChildRemoved(stRef, (snap) => { delete dataObj[snap.key]; processData(); });
+        onChildAdded(stRef, (snap) => { dataObj[snap.key] = snap.val(); scheduleProcessData(); });
+        onChildChanged(stRef, (snap) => { dataObj[snap.key] = snap.val(); scheduleProcessData(); });
+        onChildRemoved(stRef, (snap) => { delete dataObj[snap.key]; scheduleProcessData(); });
     }
 
     listenToApp(db1, data1, 1);
     listenToApp(db2, data2, 2);
 
+    document.getElementById('tableBody').addEventListener('click', (e) => {
+        const delBtn = e.target.closest('.btn-del');
+        if (delBtn) {
+            const { station, code, session } = delBtn.dataset;
+            if (station !== undefined && code !== undefined && session) {
+                deleteRecord(station, code, Number(session));
+            }
+        }
+    });
+
     function processData() {
         combinedData = [];
-        Object.keys(data1).forEach(station => {
-            if (data1[station] && data1[station].length > 0) {
-                data1[station].forEach(item => combinedData.push({ station, code: item.code, session: 1 }));
-            }
-        });
-        Object.keys(data2).forEach(station => {
-            if (data2[station] && data2[station].length > 0) {
-                data2[station].forEach(item => combinedData.push({ station, code: item.code, session: 2 }));
-            }
-        });
+        const pushEntries = (dataObj, sessionNum) => {
+            Object.keys(dataObj).forEach(station => {
+                const entries = dataObj[station];
+                if (Array.isArray(entries) && entries.length > 0) {
+                    const stationStr = String(station ?? "");
+                    const estacion = getEstacion(stationStr);
+                    entries.forEach(item => {
+                        if (!item) return;
+                        const codeStr = String(item.code ?? "").trim();
+                        if (!codeStr) return;
+                        const uid = `${sessionNum}-${stationStr}-${codeStr}`;
+                        combinedData.push({ uid, station: stationStr, estacion, code: codeStr, session: sessionNum });
+                    });
+                }
+            });
+        };
+        pushEntries(data1, 1);
+        pushEntries(data2, 2);
         renderTable();
     }
 
@@ -152,15 +199,19 @@
     function deleteRecord(station, code, session) {
         if (confirm(`¿Estás seguro de eliminar el código ${code} de la ubicación ${station} (Sesión ${session})?`)) {
             const targetDb = session === 1 ? db1 : db2;
-            set(ref(targetDb, `picking_live/stationsData/${station}`), []);
-            remove(ref(targetDb, `picking_live/codeMap/${code}`));
+            const up = {};
+            up[`picking_live/stationsData/${station}`] = null;
+            if (code) up[`picking_live/codeMap/${code}`] = null;
+            update(ref(targetDb), up).catch(() => alert("Error al eliminar el registro en la nube. Verifica tu conexión."));
         }
     }
 
     function deleteAllRecords() {
         if (confirm('⚠️ ¿Estás seguro de ELIMINAR TODOS los registros de AMBAS sesiones?')) {
-            remove(ref(db1, 'picking_live/stationsData')); remove(ref(db1, 'picking_live/codeMap'));
-            remove(ref(db2, 'picking_live/stationsData')); remove(ref(db2, 'picking_live/codeMap'));
+            Promise.all([
+                update(ref(db1, 'picking_live'), { stationsData: null, codeMap: null }),
+                update(ref(db2, 'picking_live'), { stationsData: null, codeMap: null })
+            ]).catch(() => alert("Error al eliminar los registros en la nube. Verifica tu conexión."));
         }
     }
 
@@ -170,10 +221,22 @@
         let renderList = combinedData;
 
         const codeCounts = {};
+        const allExistingIds = new Set();
         let totalDuplicados = 0;
         
-        combinedData.forEach(item => { codeCounts[item.code] = (codeCounts[item.code] || 0) + 1; });
+        combinedData.forEach(item => {
+            allExistingIds.add(item.uid);
+            codeCounts[item.code] = (codeCounts[item.code] || 0) + 1;
+        });
         combinedData.forEach(item => { if(codeCounts[item.code] > 1) totalDuplicados++; });
+
+        // Limpieza real de filas eliminadas en Firebase para evitar fugas de memoria
+        rowElements.forEach((row, uid) => {
+            if (!allExistingIds.has(uid)) {
+                row.remove();
+                rowElements.delete(uid);
+            }
+        });
 
         const statsCounter = document.getElementById('statsCounter');
         if(statsCounter) {
@@ -188,16 +251,19 @@
 
         if (showDuplicatesOnly) {
             renderList = renderList.filter(item => codeCounts[item.code] > 1);
-            renderList.sort((a, b) => a.code.localeCompare(b.code));
+            renderList = [...renderList].sort((a, b) => a.code.localeCompare(b.code));
         }
 
-        const currentVisibleIds = new Set();
-        
         if (renderList.length === 0) {
-            if (rowElements.size === 0) {
-                tbody.innerHTML = `<div id="emptyMsg" style="padding: 20px; text-align: center; color: #94a3b8;">No se encontraron registros.</div>`;
-            } else {
-                rowElements.forEach(row => row.style.display = 'none');
+            rowElements.forEach(row => { if (row.style.display !== 'none') row.style.display = 'none'; });
+            if (!document.getElementById('emptyMsg')) {
+                const emptyDiv = document.createElement('div');
+                emptyDiv.id = 'emptyMsg';
+                emptyDiv.style.padding = '20px';
+                emptyDiv.style.textAlign = 'center';
+                emptyDiv.style.color = '#94a3b8';
+                emptyDiv.textContent = 'No se encontraron registros.';
+                tbody.appendChild(emptyDiv);
             }
             return;
         }
@@ -205,35 +271,55 @@
         const emptyMsg = document.getElementById('emptyMsg');
         if(emptyMsg) emptyMsg.remove();
 
+        const currentVisibleIds = new Set();
+        const newRowsFragment = document.createDocumentFragment();
+
         renderList.forEach(item => {
-            const uid = `${item.session}-${item.station}-${item.code}`;
+            const uid = item.uid;
             currentVisibleIds.add(uid);
             
             const isDuplicate = codeCounts[item.code] > 1;
             const rowClass = isDuplicate ? 'data-row duplicated' : 'data-row';
             const badgeClass = item.session === 1 ? 'badge-s1' : 'badge-s2';
-            const estacionNum = getEstacion(item.station);
 
             let row = rowElements.get(uid);
             if (!row) {
-                // Solo inyectamos innerHTML la primera vez que detecta un pitado
                 row = document.createElement('div');
                 rowElements.set(uid, row);
-                
-                row.innerHTML = `
-                    <div><b>${estacionNum}</b></div>
-                    <div><b>${item.station}</b></div>
-                    <div style="font-family:monospace; color:var(--accent); font-size: 1.05rem;">${item.code}</div>
-                    <div><span class="${badgeClass}">Sesión #${item.session}</span></div>
-                    <div>
-                        <button class="btn-del">
-                            🗑️ Eliminar
-                        </button>
-                    </div>
-                `;
-                
-                row.querySelector('.btn-del').onclick = () => deleteRecord(item.station, item.code, item.session);
-                tbody.appendChild(row);
+
+                const estCol = document.createElement('div');
+                const estBold = document.createElement('b');
+                estBold.textContent = item.estacion;
+                estCol.appendChild(estBold);
+
+                const stCol = document.createElement('div');
+                const stBold = document.createElement('b');
+                stBold.textContent = item.station;
+                stCol.appendChild(stBold);
+
+                const codeCol = document.createElement('div');
+                codeCol.style.fontFamily = 'monospace';
+                codeCol.style.color = 'var(--accent)';
+                codeCol.style.fontSize = '1.05rem';
+                codeCol.textContent = item.code;
+
+                const badgeCol = document.createElement('div');
+                const badgeSpan = document.createElement('span');
+                badgeSpan.className = badgeClass;
+                badgeSpan.textContent = `Sesión #${item.session}`;
+                badgeCol.appendChild(badgeSpan);
+
+                const actionCol = document.createElement('div');
+                const delBtn = document.createElement('button');
+                delBtn.className = 'btn-del';
+                delBtn.textContent = '🗑️ Eliminar';
+                delBtn.dataset.station = item.station;
+                delBtn.dataset.code = item.code;
+                delBtn.dataset.session = String(item.session);
+                actionCol.appendChild(delBtn);
+
+                row.append(estCol, stCol, codeCol, badgeCol, actionCol);
+                newRowsFragment.appendChild(row);
             }
             
             // Actualización In-Place rápida
@@ -241,10 +327,38 @@
             if (row.style.display === 'none') row.style.display = 'grid';
         });
 
-        // Ocultar las filas que ya no cumplen con la búsqueda/eliminación
+        if (newRowsFragment.childNodes.length > 0) {
+            tbody.appendChild(newRowsFragment);
+        }
+
+        // Ocultar las filas que no coinciden con la búsqueda o filtro actual
         rowElements.forEach((row, uid) => {
-            if (!currentVisibleIds.has(uid)) row.style.display = 'none';
+            if (!currentVisibleIds.has(uid) && row.style.display !== 'none') {
+                row.style.display = 'none';
+            }
         });
+
+        // Agrupación visual real en el DOM cuando está activo el filtro de duplicados
+        if (showDuplicatesOnly && renderList.length > 1) {
+            let needsReorder = false;
+            let prevNode = null;
+            for (let i = 0; i < renderList.length; i++) {
+                const row = rowElements.get(renderList[i].uid);
+                if (i > 0 && prevNode && prevNode.nextElementSibling !== row) {
+                    needsReorder = true;
+                    break;
+                }
+                prevNode = row;
+            }
+            if (needsReorder) {
+                const reorderFragment = document.createDocumentFragment();
+                renderList.forEach(item => {
+                    const row = rowElements.get(item.uid);
+                    if (row) reorderFragment.appendChild(row);
+                });
+                tbody.appendChild(reorderFragment);
+            }
+        }
     }
 
     function exportToExcel() {
@@ -255,13 +369,15 @@
             14,
             1,
             item.code,
-            getEstacion(item.station),
+            item.estacion,
             item.station,
             1
         ]);
         const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
         const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, "Consolidado"); XLSX.writeFile(wb, "Reporte_Consolidado_Picking.xlsx");
     }
+
+    scheduleProcessData();
 
     window.handleSearch = handleSearch;
     window.toggleDuplicates = toggleDuplicates;

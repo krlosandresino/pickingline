@@ -19,7 +19,7 @@
         .header-row span { font-size: 0.8rem; color: var(--accent); text-transform: uppercase; font-weight: bold; letter-spacing: 1px; }
         .scroll-area { flex: 1; overflow-y: auto; padding: 0 25px 40px 25px; }
         .table-body-container { background: var(--panel); border-radius: 0 0 12px 12px; border: 1px solid var(--border); width: 100%; max-width: 1300px; margin: 0 auto; }
-        .data-row { display: grid; grid-template-columns: 1.5fr 1fr 2fr 1fr 0.5fr; padding: 12px 20px; border-bottom: 1px solid var(--border); align-items: center; font-size: 0.95rem; cursor: pointer; transition: background 0.2s; }
+        .data-row { display: grid; grid-template-columns: 1.5fr 1fr 2fr 1fr 0.5fr; padding: 12px 20px; border-bottom: 1px solid var(--border); align-items: center; font-size: 0.95rem; cursor: pointer; transition: background 0.2s; content-visibility: auto; contain-intrinsic-size: 48px; }
         .data-row:hover { background: rgba(255,255,255,0.05); }
         .active-row { background: rgba(56, 189, 248, 0.2) !important; border-left: 5px solid var(--accent); scroll-margin-top: 10px; }
         .status-completed { color: var(--success); font-weight: bold; }
@@ -47,7 +47,7 @@
     <div class="top-container">
         <div class="header-fixed">
             <div class="header-top">
-                <h3 style="margin:0;">LINEA DE PICKING <small style="color:var(--accent)">| Oriflame</small></h3>
+                <h3 style="margin:0;">LINEA DE PICKING <small style="color:var(--accent)">| Oriflame</small> <small id="connStatus" style="font-size:0.75rem; margin-left:8px; color:#94a3b8;">● Conectando...</small></h3>
                 <div>
                     <button onclick="location.reload()" style="background:transparent; border:1px solid #94a3b8; color:#94a3b8; padding:5px 15px; border-radius:5px; cursor:pointer; margin-right: 10px;">Volver al Menú</button>
                     <button onclick="exportToExcel()" style="background:transparent; border:1px solid var(--accent); color:var(--accent); padding:5px 15px; border-radius:5px; cursor:pointer;">Exportar Reporte</button>
@@ -86,6 +86,7 @@
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
 
     function playTone(freq, type, duration) {
+        if (audioCtx.state === 'suspended') audioCtx.resume();
         const osc = audioCtx.createOscillator(); const gain = audioCtx.createGain();
         osc.type = type; osc.frequency.value = freq; osc.connect(gain); gain.connect(audioCtx.destination);
         osc.start(); gain.gain.exponentialRampToValueAtTime(0.00001, audioCtx.currentTime + duration); osc.stop(audioCtx.currentTime + duration);
@@ -98,6 +99,18 @@
             msg.lang = 'es-MX'; msg.rate = 1.05; msg.pitch = 1.1; window.speechSynthesis.speak(msg);
         }
     }
+
+    onValue(ref(db, '.info/connected'), (snap) => {
+        const statusEl = document.getElementById('connStatus');
+        if (!statusEl) return;
+        if (snap.val() === true) {
+            statusEl.textContent = '● Online';
+            statusEl.style.color = 'var(--success)';
+        } else {
+            statusEl.textContent = '● Sin conexión';
+            statusEl.style.color = 'var(--danger)';
+        }
+    });
 
     onValue(ref(db, 'picking_live/stationsList'), (snapshot) => {
         const list = snapshot.val();
@@ -116,6 +129,21 @@
     onChildAdded(cmRef, (snap) => codeMap.set(snap.key, snap.val()));
     onChildRemoved(cmRef, (snap) => codeMap.delete(snap.key));
 
+    document.getElementById('tableBody').addEventListener('click', (e) => {
+        const delBtn = e.target.closest('.btn-del');
+        if (delBtn) {
+            e.stopPropagation();
+            const s = delBtn.dataset.station;
+            const c = delBtn.dataset.code;
+            if (s && c) deleteItem(s, c);
+            return;
+        }
+        const row = e.target.closest('.data-row');
+        if (row && row.dataset.station) {
+            selectStation(row.dataset.station);
+        }
+    });
+
     async function enterLiveSession() {
         if (audioCtx.state === 'suspended') audioCtx.resume();
         const snapshot = await get(ref(db, 'picking_live/stationsList'));
@@ -126,14 +154,24 @@
     }
 
     document.getElementById('excelInput').addEventListener('change', function(e) {
+        if (!e.target.files[0]) return;
         const reader = new FileReader();
         reader.onload = (event) => {
             const data = new Uint8Array(event.target.result);
             const wb = XLSX.read(data, {type: 'array'});
             const json = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]]);
             let tempSD = {}; let tempSL = [];
-            json.forEach(row => { const n = row.Estacion || row.UBICACION || Object.values(row)[0]; if(n && !tempSD[n]) { tempSD[n] = []; tempSL.push(n); } });
-            set(ref(db, 'picking_live'), { stationsData: tempSD, stationsList: tempSL, codeMap: {} }).then(() => enterLiveSession());
+            json.forEach(row => {
+                const raw = row.Estacion || row.UBICACION || Object.values(row)[0];
+                if (raw !== undefined && raw !== null) {
+                    const n = String(raw).trim().replace(/[.#$\[\]\/]/g, '-');
+                    if (n && !tempSD[n]) { tempSD[n] = []; tempSL.push(n); }
+                }
+            });
+            if (tempSL.length === 0) return showNotify("El archivo Excel no contiene ubicaciones válidas.", "var(--danger)");
+            set(ref(db, 'picking_live'), { stationsData: tempSD, stationsList: tempSL, codeMap: {} })
+                .then(() => enterLiveSession())
+                .catch(() => showNotify("Error al guardar el Excel en la nube. Verifica tu conexión.", "var(--danger)"));
         };
         reader.readAsArrayBuffer(e.target.files[0]);
     });
@@ -141,9 +179,18 @@
     function updateSelectOptions() {
         const select = document.getElementById('activeStation');
         const current = select.value;
-        if(select.options.length === stationsList.length) return;
+        const isSameList = select.options.length === stationsList.length &&
+            stationsList.every((n, idx) => select.options[idx].value === String(n));
+        if (isSameList) return;
         select.innerHTML = '';
-        stationsList.forEach(n => { let o = document.createElement('option'); o.value = n; o.textContent = n; select.appendChild(o); });
+        const fragment = document.createDocumentFragment();
+        stationsList.forEach(n => {
+            let o = document.createElement('option');
+            o.value = n;
+            o.textContent = n;
+            fragment.appendChild(o);
+        });
+        select.appendChild(fragment);
         if(current && stationsList.some(x => String(x) === String(current))) select.value = current;
         currentActiveStation = select.value;
     }
@@ -160,37 +207,98 @@
         rowElements.clear();
         
         currentActiveStation = document.getElementById('activeStation').value;
+        const fragment = document.createDocumentFragment();
         
         stationsList.forEach(name => {
             const row = document.createElement('div');
-            container.appendChild(row);
-            rowElements.set(name, row);
-            updateSingleRow(name); 
+            row.className = 'data-row';
+            row.dataset.station = name;
+
+            const nameCol = document.createElement('div');
+            const nameBold = document.createElement('b');
+            nameBold.textContent = name;
+            nameCol.appendChild(nameBold);
+
+            const countCol = document.createElement('div');
+            const countEl = document.createElement('span');
+            countEl.className = 'count-badge';
+            countCol.appendChild(countEl);
+
+            const codeEl = document.createElement('div');
+            codeEl.style.fontFamily = 'monospace';
+            codeEl.style.color = '#94a3b8';
+
+            const statusCol = document.createElement('div');
+            const statusEl = document.createElement('span');
+            statusCol.appendChild(statusEl);
+
+            const actionCol = document.createElement('div');
+            const delBtn = document.createElement('button');
+            delBtn.className = 'btn-del';
+            delBtn.textContent = 'X';
+            delBtn.dataset.station = name;
+            delBtn.style.display = 'none';
+            actionCol.appendChild(delBtn);
+
+            row.append(nameCol, countCol, codeEl, statusCol, actionCol);
+            fragment.appendChild(row);
+            rowElements.set(String(name), { row, countEl, codeEl, statusEl, delBtn });
+            updateSingleRow(name);
         });
-        setTimeout(() => {
-            document.getElementById('activeRow')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }, 50);
+        container.appendChild(fragment);
+        requestAnimationFrame(() => {
+            document.getElementById('activeRow')?.scrollIntoView({ behavior: 'auto', block: 'center' });
+        });
     }
 
     function updateSingleRow(name) {
-        const row = rowElements.get(name);
-        if(!row) return; 
+        const refs = rowElements.get(String(name));
+        if(!refs) return;
+        const { row, countEl, codeEl, statusEl, delBtn } = refs;
         const active = document.getElementById('activeStation').value;
         const isActive = (String(name) === String(active)); 
         const cur = stationsData[name] || []; 
         const has = cur.length > 0;
         
-        row.className = 'data-row' + (isActive ? ' active-row' : '');
-        if(isActive) row.id = 'activeRow'; else row.removeAttribute('id');
-        
-        row.onclick = () => selectStation(name);
-        let statusHtml = isActive ? '<span class="status-scanning">● MI UBICACIÓN</span>' : 
-                         (has ? '<span class="status-completed">✓ COMPLETADO</span>' : '<span style="color:#475569">Esperando</span>');
-        
-        row.innerHTML = `<div><b>${name}</b></div><div><span class="count-badge">${cur.length}</span></div>
-            <div style="font-family:monospace; color:#94a3b8">${cur[0]?.code || '-'}</div>
-            <div>${statusHtml}</div>
-            <div>${has ? `<button class="btn-del" onclick="event.stopPropagation(); window.deleteItem('${name}', '${cur[0].code}')">X</button>` : ''}</div>`;
+        const targetClass = 'data-row' + (isActive ? ' active-row' : '');
+        if (row.className !== targetClass) row.className = targetClass;
+        if (isActive) {
+            if (row.id !== 'activeRow') row.id = 'activeRow';
+        } else if (row.id === 'activeRow') {
+            row.removeAttribute('id');
+        }
+
+        const countStr = String(cur.length);
+        if (countEl.textContent !== countStr) countEl.textContent = countStr;
+
+        const codeStr = cur[0]?.code || '-';
+        if (codeEl.textContent !== codeStr) codeEl.textContent = codeStr;
+
+        const newState = isActive ? 'active' : (has ? 'done' : 'wait');
+        if (statusEl.dataset.state !== newState) {
+            statusEl.dataset.state = newState;
+            if (newState === 'active') {
+                statusEl.className = 'status-scanning';
+                statusEl.style.color = '';
+                statusEl.textContent = '● MI UBICACIÓN';
+            } else if (newState === 'done') {
+                statusEl.className = 'status-completed';
+                statusEl.style.color = '';
+                statusEl.textContent = '✓ COMPLETADO';
+            } else {
+                statusEl.className = '';
+                statusEl.style.color = '#475569';
+                statusEl.textContent = 'Esperando';
+            }
+        }
+
+        if (has) {
+            if (delBtn.style.display === 'none') delBtn.style.display = '';
+            if (delBtn.dataset.code !== String(cur[0].code)) delBtn.dataset.code = String(cur[0].code);
+        } else {
+            if (delBtn.style.display !== 'none') delBtn.style.display = 'none';
+            if (delBtn.dataset.code) delBtn.dataset.code = '';
+        }
     }
 
     function updateView() {
@@ -203,16 +311,16 @@
         } else if (!oldActive) {
             const oldElement = document.getElementById('activeRow');
             if (oldElement) {
-                const oldName = oldElement.querySelector('b')?.innerText;
+                const oldName = oldElement.dataset.station || oldElement.querySelector('b')?.innerText;
                 if (oldName && oldName !== newActive) updateSingleRow(oldName);
             }
         }
         
         updateSingleRow(newActive);
         
-        setTimeout(() => {
-            document.getElementById('activeRow')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }, 10);
+        requestAnimationFrame(() => {
+            document.getElementById('activeRow')?.scrollIntoView({ behavior: 'auto', block: 'center' });
+        });
     }
 
     function processScan() {
@@ -240,12 +348,24 @@
         input.value = ''; input.focus();
         
         const up = {}; up[`picking_live/stationsData/${station}`] = [entry]; up[`picking_live/codeMap/${code}`] = station;
-        update(ref(db), up);
+        update(ref(db), up).catch(() => showNotify(`Error al sincronizar código ${code}. Verifica tu conexión.`, 'var(--danger)'));
     }
 
     function irASiguienteEstacion(s) { let i = stationsList.findIndex(x => String(x) === String(s.value)); s.value = stationsList[(i !== -1 ? i + 1 : 0) % stationsList.length]; }
-    function deleteItem(s, c) { if(confirm(`¿Eliminar el código ${c}?`)) { set(ref(db, `picking_live/stationsData/${s}`), []); remove(ref(db, `picking_live/codeMap/${c}`)); }}
-    function clearStationData() { if(confirm("¿BORRAR TODOS los códigos de TODAS las estaciones?")) { set(ref(db, 'picking_live/codeMap'), {}); stationsList.forEach(s => set(ref(db, `picking_live/stationsData/${s}`), [])); }}
+    function deleteItem(s, c) {
+        if(confirm(`¿Eliminar el código ${c}?`)) {
+            const up = {};
+            up[`picking_live/stationsData/${s}`] = null;
+            up[`picking_live/codeMap/${c}`] = null;
+            update(ref(db), up).catch(() => showNotify("Error al eliminar en la nube. Verifica tu conexión.", "var(--danger)"));
+        }
+    }
+    function clearStationData() {
+        if(confirm("¿BORRAR TODOS los códigos de TODAS las estaciones?")) {
+            update(ref(db, 'picking_live'), { codeMap: null, stationsData: null })
+                .catch(() => showNotify("Error al limpiar en la nube. Verifica tu conexión.", "var(--danger)"));
+        }
+    }
     document.getElementById('barcodeInput').addEventListener('keypress', e => { if(e.key === 'Enter') processScan(); });
     function showNotify(t, c) { const m = document.getElementById('msg'); m.innerHTML = t; m.style.backgroundColor = c; m.style.display = 'block'; setTimeout(() => m.style.display = 'none', 3000); }
     function exportToExcel() {
